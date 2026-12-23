@@ -42,7 +42,106 @@ const DIALOG_WINDOW = /MillenniumWindow_(Settings|FriendsList)|ModalDialog|Frien
 const MENU_WINDOW = /MillenniumWindow_ContextMenu|ContextMenuPopupBody|ContextMenuPopup/i;
 const MENU_MIN_ALPHA = 0.38;
 
+interface KlassState {
+	glass?: boolean;
+	lightness?: number;
+	light?: boolean;
+	palette?: Record<string, string>;
+}
+
 type AnyWindow = Window & typeof globalThis & Record<string, any>;
+
+// Klass writes these files on every mode/theme switch. When present their CSS
+// owns the Steam surfaces (Glass'd or opaque, following the lightness slider);
+// the old inline transparency shaping stays as the fallback without Klass.
+let klassState: KlassState | null = null;
+let klassCss = '';
+const trackedDocuments = new Set<Document>();
+const trackedWindows = new Set<AnyWindow>();
+const forcedInline = new Map<HTMLElement, { value: string; priority: string }>();
+const hookToken = {};
+
+function forceBackground(element: HTMLElement | null | undefined, value: string) {
+	if (!element) return;
+	if (!forcedInline.has(element)) {
+		forcedInline.set(element, {
+			value: element.style.getPropertyValue('background-color'),
+			priority: element.style.getPropertyPriority('background-color'),
+		});
+	}
+	element.style.setProperty('background-color', value, 'important');
+}
+
+function clearForcedInlineStyles(doc?: Document) {
+	for (const [element, previous] of forcedInline) {
+		if (doc && element.ownerDocument !== doc) continue;
+		if (previous.value) element.style.setProperty('background-color', previous.value, previous.priority || '');
+		else element.style.removeProperty('background-color');
+		forcedInline.delete(element);
+	}
+}
+
+function applyKlassDocument(doc: Document) {
+	if (!doc || !doc.documentElement) return;
+	let style = doc.getElementById('stlt-klass-theme') as HTMLStyleElement | null;
+	if (!klassCss) {
+		style?.remove();
+		return;
+	}
+	if (!style) {
+		style = doc.createElement('style');
+		style.id = 'stlt-klass-theme';
+		doc.documentElement.appendChild(style);
+	}
+	if (style.textContent !== klassCss) style.textContent = klassCss;
+	// Keep it last in the document so it wins over QuickCSS/Millennium's style
+	// element when both use !important with the same selector specificity.
+	if (doc.documentElement.lastElementChild !== style) doc.documentElement.appendChild(style);
+	if (klassState && klassState.glass === false) clearForcedInlineStyles(doc);
+}
+
+function registerDocument(doc: Document) {
+	if (!doc) return;
+	if (trackedDocuments.has(doc)) {
+		applyKlassDocument(doc);
+		return;
+	}
+	trackedDocuments.add(doc);
+	applyKlassDocument(doc);
+	styleDocument(doc);
+}
+
+function trackWindow(win: AnyWindow | null | undefined) {
+	if (!win || trackedWindows.has(win)) return;
+	trackedWindows.add(win);
+	let attempts = 0;
+	const attach = () => {
+		if (attempts++ > 12) return;
+		try {
+			const doc = win.document;
+			if (doc && doc.documentElement) {
+				registerDocument(doc);
+				if (doc.readyState === 'loading') {
+					doc.addEventListener('DOMContentLoaded', () => registerDocument(doc), { once: true });
+				}
+			}
+		} catch {
+			/* cross-origin or not ready yet */
+		}
+		win.setTimeout(attach, attempts < 5 ? 250 : 1000);
+	};
+	attach();
+}
+
+function applyKlassThemeToAll() {
+	for (const doc of trackedDocuments) {
+		try {
+			applyKlassDocument(doc);
+		} catch {
+			/* a window may have gone away */
+		}
+	}
+}
 
 function rewriteCreateFlags(url: unknown, name: unknown): unknown {
 	if (typeof url !== 'string' || url.length === 0) return url;
@@ -57,7 +156,7 @@ function rewriteCreateFlags(url: unknown, name: unknown): unknown {
 /** Install the createflags hook into a window object (same-origin windows only). */
 function hookWindow(targetWindow: AnyWindow) {
 	try {
-		if (!targetWindow || targetWindow.__stltOpenHooked) return;
+		if (!targetWindow || targetWindow.__stltOpenHookedBy === hookToken) return;
 		const nativeOpen = targetWindow.open;
 		if (typeof nativeOpen !== 'function') return;
 
@@ -68,12 +167,16 @@ function hookWindow(targetWindow: AnyWindow) {
 			} catch (error) {
 				console.warn('[STLT] createflags rewrite failed:', error);
 			}
-			return nativeOpen.call(targetWindow, target, name, features);
+			const opened = nativeOpen.call(targetWindow, target, name, features);
+			if (opened) trackWindow(opened as AnyWindow);
+			return opened;
 		};
 		wrapped.__stltPatched = true;
 
 		targetWindow.open = wrapped as typeof targetWindow.open;
+		targetWindow.__stltOpenHookedBy = hookToken;
 		targetWindow.__stltOpenHooked = true;
+		trackWindow(targetWindow);
 	} catch (error) {
 		console.warn('[STLT] could not hook window.open:', error);
 	}
@@ -95,6 +198,9 @@ const styledDocuments = new WeakSet<Document>();
 
 function styleDocument(doc: Document) {
 	if (!doc || !doc.documentElement || styledDocuments.has(doc)) return;
+	// Klass opaque mode paints the whole surface itself. Keep the old inline
+	// transparency shaping for Glass mode and for the no-Klass fallback.
+	if (klassState !== null && klassState.glass === false) return;
 
 	try {
 		const win = doc.defaultView as AnyWindow | null;
@@ -128,7 +234,7 @@ function styleDocument(doc: Document) {
 			if (!color) return;
 			const [r, g, b, alpha] = color;
 			if (alpha >= MENU_MIN_ALPHA) return;
-			(element as HTMLElement).style.setProperty('background-color', `rgba(${r}, ${g}, ${b}, ${MENU_MIN_ALPHA})`, 'important');
+			forceBackground(element as HTMLElement, `rgba(${r}, ${g}, ${b}, ${MENU_MIN_ALPHA})`);
 		};
 
 		const styleDialogSurface = (element: Element) => {
@@ -137,15 +243,18 @@ function styleDocument(doc: Document) {
 			if (!color) return;
 			const [r, g, b, alpha] = color;
 			if (alpha < 1) return; // already translucent
-			(element as HTMLElement).style.setProperty('background-color', `rgba(${r}, ${g}, ${b}, 0.2)`, 'important');
+			forceBackground(element as HTMLElement, `rgba(${r}, ${g}, ${b}, 0.2)`);
 		};
 
 		const pass = (firstPass: boolean) => {
 			if (doc !== (win.document ?? null)) return;
+			// A mode switch to opaque must stop late timers/observers from
+			// re-applying inline transparency over Klass's opaque CSS.
+			if (klassState !== null && klassState.glass === false) return;
 
 			if (firstPass && isDialog) {
 				for (const element of [doc.documentElement, doc.body]) {
-					(element as HTMLElement | null)?.style?.setProperty('background-color', 'transparent', 'important');
+					forceBackground(element as HTMLElement | null, 'transparent');
 				}
 			}
 
@@ -195,7 +304,8 @@ function handlePopup(popup: any) {
 		return;
 	}
 	hookWindow(popup.window as AnyWindow);
-	if (popup.window.document) styleDocument(popup.window.document);
+	trackWindow(popup.window as AnyWindow);
+	if (popup.window.document) registerDocument(popup.window.document);
 }
 
 /* 1. This context creates the main window at startup. */
@@ -216,4 +326,83 @@ try {
 	console.warn('[STLT] popup manager hook failed:', error);
 }
 
+function resetFallbackStyling() {
+	// Leaving opaque mode: clear the one-pass markers so the inline patch can
+	// run again on documents that were registered while Klass owned them.
+	for (const doc of trackedDocuments) {
+		if (!doc || !doc.documentElement) continue;
+		styledDocuments.delete(doc);
+		for (const element of Array.from(doc.querySelectorAll('*'))) {
+			const node = element as HTMLElement & { __stltDone?: boolean };
+			delete node.__stltDone;
+		}
+	}
+}
+
+function applyKlassThemeState(nextState: KlassState | null, nextCss: string) {
+	const wasOpaque = klassState !== null && klassState.glass === false;
+	klassState = nextState;
+	klassCss = nextCss;
+	const nowOpaque = klassState !== null && klassState.glass === false;
+
+	if (nowOpaque) {
+		clearForcedInlineStyles();
+	} else if (wasOpaque) {
+		resetFallbackStyling();
+	}
+
+	applyKlassThemeToAll();
+
+	if (!nowOpaque) {
+		for (const doc of trackedDocuments) {
+			try {
+				styleDocument(doc);
+			} catch {
+				/* a window may have gone away */
+			}
+		}
+	}
+}
+
+async function pollKlassTheme() {
+	let ok = true;
+	try {
+		// @ts-ignore generated by starlight
+		const rawState = await backend.klass_theme_json();
+		// @ts-ignore generated by starlight
+		const rawCss = await backend.klass_theme_css();
+		let nextState: KlassState | null = null;
+		if (rawState && typeof rawState === 'object') {
+			// Millennium's FFI layer parses JSON-looking string returns into
+			// objects before they reach the frontend.
+			nextState = rawState as KlassState;
+		} else if (rawState && String(rawState).trim()) {
+			try {
+				const parsed = JSON.parse(String(rawState));
+				if (parsed && typeof parsed === 'object') nextState = parsed as KlassState;
+			} catch {
+				nextState = null;
+			}
+		}
+		const nextCss = rawCss ? String(rawCss) : '';
+		const stateChanged = JSON.stringify(nextState) !== JSON.stringify(klassState);
+		const cssChanged = nextCss !== klassCss;
+		if (stateChanged || cssChanged) applyKlassThemeState(nextState, nextCss);
+	} catch {
+		// Backend not ready yet (or a live plugin restart is in progress).
+		// Keep the previous theme and retry less aggressively so the Steam
+		// console is not flooded with rejected FFI calls.
+		ok = false;
+	}
+	window.setTimeout(() => {
+		void pollKlassTheme();
+	}, ok ? 500 : 3000);
+}
+
+void pollKlassTheme();
+
 console.log('[STLT] runtime transparency hook installed');
+
+export default function steamLinuxTransparency() {
+	return {};
+}

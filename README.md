@@ -57,8 +57,9 @@ Up to v2.4.8 the plugin rewrote `steamui/sp.js` with five exact string anchors a
 - is impossible on the SteamRT3 client, which spawns `steamwebhelper` directly instead of
   through the wrapper, and whose pressure-vessel container has no `ps`/`pgrep` — the helper
   that detected the flags silently reported "not applied" forever,
-- has no settings to configure anyway, so the whole backend, the settings UI, the restart
-  watchdog and the log file are gone in v3.
+- has no settings to configure anyway, so the old patch backend, settings UI, restart
+  watchdog and log file are gone in v3. v3 keeps only a tiny Lua backend that exposes
+  Klass's generated Steam theme state/CSS to the frontend (see below).
 
 ## Requirements
 
@@ -90,6 +91,21 @@ transparent theme must supply the translucent colours.
 Copy the file's contents into **Millennium → Quick CSS** and save. Its class names track
 Steam's hashed CSS modules, so they may need refreshing after a large Steam UI update.
 
+## Optional Klass integration (opaque and Glass themes)
+
+When Klass manages the desktop theme, its `tools/theme-integrate.py` writes two live files:
+
+- `~/.local/state/klass/steam-theme.json` — the active Glass/opaque state, lightness
+  level and Klass palette.
+- `~/.local/state/klass/steam-theme.css` — the generated Glass theme, or an opaque Steam
+  theme derived from the Klass palette (following the 0–100 lightness slider).
+
+The plugin's backend reads those files and its frontend injects the CSS into Steam's main,
+Settings, Friends List, menu and chat windows. In opaque mode the old inline transparency
+shaping is skipped and cleared, so Klass's opaque surfaces win; switching back to Glass
+restores the transparent theme and inline menu/dialog shaping immediately. The plugin also
+still works standalone with a static Quick CSS theme when those files are absent.
+
 ## Menus, tiling and blur
 
 Menus keep their own flag set plus the two transparency bits, so they stay popups: tiling
@@ -105,8 +121,8 @@ blurs menus; set it to `0` to leave the theme value untouched.
 ## Build from source
 
 ```bash
-bun install
-bun run build
+npm install
+npm run build
 ```
 
 Starlight writes `steam-linux-transparency.star` and installs it into

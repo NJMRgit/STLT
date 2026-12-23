@@ -5,6 +5,10 @@ version = "3.0.0"
 author = "NJMRgit"
 description = "Native per-pixel window transparency for Steam on Linux, applied at runtime. No Steam files are patched."
 
+[backend]
+entry = "backend/main.lua"
+sources = ["backend/**/*.lua"]
+
 [frontend]
 entry = "frontend/index.ts"
 
