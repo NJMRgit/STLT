@@ -33,13 +33,17 @@ to that URL:
 
 1. The hook runs in Millennium's shared JS context, which is the context that creates the
    main window — so the main window is created transparent from the first frame.
-2. Child windows are created from the *main window's* JS context, so the plugin also hooks
+2. The plugin's Lua backend also registers a Millennium runtime patch for
+   `PopupManager.CreatePopup`, which is what creates the main window and early popups before
+   the plugin frontend has loaded. The patch is applied in memory when Steam serves the
+   SharedJSContext chunk, so the main window gets its ARGB flags from the first frame.
+3. Child windows are created from the *main window's* JS context, so the plugin also hooks
    each popup's own `window` via `g_PopupManager` (`GetPopups` + `AddPopupCreatedCallback`).
    Settings, Friends, chats, modals and menus inherit the flags without any per-window code.
-3. The flags are **added** to Steam's own flag set, never replaced. Steam's other bits carry
+4. The flags are **added** to Steam's own flag set, never replaced. Steam's other bits carry
    the window type and focus behaviour; replacing them (as v2 did for menus, with `4194576`)
    turns menus into opaque, resizable toplevels that tiling window managers try to tile.
-4. Nothing on disk is modified. `steamui/sp.js`, the CEF wrapper scripts and `config/` stay
+5. Nothing on disk is modified. `steamui/sp.js`, the CEF wrapper scripts and `config/` stay
    exactly as Valve shipped them, so there is nothing to re-apply after a Steam update and
    nothing to restore when the plugin is disabled.
 
