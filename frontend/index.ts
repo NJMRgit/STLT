@@ -29,7 +29,7 @@ const WANT_FLAGS = (1 << 22) | (1 << 8);
  * Toasts and in-game/VR overlays are composited by their host surface; forcing
  * transparency on them breaks them. These are Steam's own popup names.
  */
-const SKIP_WINDOW_NAME = /^(notificationtoasts_|desktopoverlay_|gamepadoverlay|overlay_|vr_|RemoteVideo|VRNotification)/i;
+const SKIP_WINDOW_NAME = /^(notificationtoasts_|desktopoverlay_|gamepadoverlay|overlay_|vr_|RemoteVideo|VRNotification|contextmenu_)/i;
 
 /** Windows whose background layers we make translucent: dialogs and lists. */
 const DIALOG_WINDOW = /MillenniumWindow_(Settings|FriendsList)|ModalDialog|FriendsList/i;
@@ -60,6 +60,8 @@ const trackedDocuments = new Set<Document>();
 const trackedWindows = new Set<AnyWindow>();
 const forcedInline = new Map<HTMLElement, { value: string; priority: string }>();
 const hookToken = {};
+let styleCounter = 0;
+const styleOrderObservers = new WeakMap<Document, { root: Element; observer: MutationObserver }>();
 
 function forceBackground(element: HTMLElement | null | undefined, value: string) {
 	if (!element) return;
@@ -83,22 +85,56 @@ function clearForcedInlineStyles(doc?: Document) {
 
 function applyKlassDocument(doc: Document) {
 	if (!doc || !doc.documentElement) return;
-	let style = doc.getElementById('stlt-klass-theme') as HTMLStyleElement | null;
+	const existing = doc.getElementById('stlt-klass-theme');
 	if (!klassCss) {
-		style?.remove();
+		existing?.remove();
 		return;
 	}
-	if (!style) {
-		style = doc.createElement('style');
-		style.id = 'stlt-klass-theme';
-		doc.documentElement.appendChild(style);
-	}
-	if (style.textContent !== klassCss) style.textContent = klassCss;
-	// Keep it last in the document so it wins over QuickCSS/Millennium's style
-	// element when both use !important with the same selector specificity.
-	if (doc.documentElement.lastElementChild !== style) doc.documentElement.appendChild(style);
+	// Re-create the node with unique content every time. Popups are built with
+	// document.write while Millennium injects its own <style>, and Chromium
+	// reuses the stale CSSStyleSheet for identical text (wrong cascade order)
+	// or keeps a sheet inserted during loading inert. Fresh unique text always
+	// produces a new active sheet appended after every existing stylesheet.
+	existing?.remove();
+	const style = doc.createElement('style');
+	style.id = 'stlt-klass-theme';
+	style.textContent = `/* stlt:${++styleCounter} */\n${klassCss}`;
+	doc.documentElement.appendChild(style);
+	watchStyleOrder(doc);
 	if (klassState && klassState.glass === false) clearForcedInlineStyles(doc);
 }
+
+/** Re-apply after Steam/Millennium adds a stylesheet later (e.g. QuickCSS). */
+function watchStyleOrder(doc: Document) {
+	const root = doc.documentElement;
+	const view = doc.defaultView as AnyWindow | null;
+	if (!root || !view?.MutationObserver) return;
+	const previous = styleOrderObservers.get(doc);
+	if (previous?.root === root) return;
+	previous?.observer.disconnect();
+	const observer = new view.MutationObserver((records: MutationRecord[]) => {
+		let externalStyle = false;
+		for (const record of records) {
+			for (const node of Array.from(record.addedNodes)) {
+				if (node.nodeType !== 1) continue;
+				const element = node as HTMLElement;
+				if (element.id === 'stlt-klass-theme') continue;
+				if (element.tagName === 'STYLE' || (element.tagName === 'LINK' && (element as HTMLLinkElement).rel === 'stylesheet')) {
+					externalStyle = true;
+				}
+			}
+		}
+		if (!externalStyle) return;
+		try {
+			applyKlassDocument(doc);
+		} catch {
+			/* a window may have gone away */
+		}
+	});
+	observer.observe(root, { childList: true, subtree: true });
+	styleOrderObservers.set(doc, { root, observer });
+}
+
 
 function registerDocument(doc: Document) {
 	if (!doc) return;
@@ -168,7 +204,10 @@ function hookWindow(targetWindow: AnyWindow) {
 				console.warn('[STLT] createflags rewrite failed:', error);
 			}
 			const opened = nativeOpen.call(targetWindow, target, name, features);
-			if (opened) trackWindow(opened as AnyWindow);
+			if (opened) {
+				hookWindow(opened as AnyWindow);
+				trackWindow(opened as AnyWindow);
+			}
 			return opened;
 		};
 		wrapped.__stltPatched = true;

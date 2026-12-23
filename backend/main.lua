@@ -50,7 +50,7 @@ end
 -- Millennium applies these patches in memory when the SharedJSContext bundle is
 -- served. Patching PopupManager::CreatePopup there adds the ARGB bits to the
 -- main window and every popup before the plugin frontend itself has loaded.
-local POPUP_CREATION_FLAGS = [=[((/^(notificationtoasts_|desktopoverlay_|gamepadoverlay|overlay_|vr_|RemoteVideo|VRNotification)/i.test(String(arguments[0]))?arguments[1].eCreationFlags:(((arguments[1].eCreationFlags??0)|4194304|256)>>>0)))]=]
+local POPUP_CREATION_FLAGS = [=[((/^(notificationtoasts_|desktopoverlay_|gamepadoverlay|overlay_|vr_|RemoteVideo|VRNotification|contextmenu_)/i.test(String(arguments[0]))?arguments[1].eCreationFlags:(((arguments[1].eCreationFlags??0)|4194304|256)>>>0)))]=]
 
 local function on_load()
     millennium.ready()
